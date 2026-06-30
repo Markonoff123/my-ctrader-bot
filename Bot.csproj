@@ -1,0 +1,343 @@
+using System;
+using cAlgo.API;
+using cAlgo.API.Internals;
+using cAlgo.API.Indicators;
+
+namespace cAlgo
+{
+    [Indicator(IsOverlay = true, TimeZone = TimeZones.UTC, AccessRights = AccessRights.None)]
+    public class QQECrossRepaintIndicator : Indicator
+    {
+        [Parameter("Fast MA Type", DefaultValue = MovingAverageType.Hull)]
+        public MovingAverageType Type1 { get; set; }
+        [Parameter("Fast MA Length", DefaultValue = 8)]
+        public int Len1 { get; set; }
+        [Parameter("Medium MA Type", DefaultValue = MovingAverageType.Hull)]
+        public MovingAverageType Type2 { get; set; }
+        [Parameter("Medium MA Length", DefaultValue = 21)]
+        public int Len2 { get; set; }
+        [Parameter("Slow MA Type", DefaultValue = MovingAverageType.Hull)]
+        public MovingAverageType Type3 { get; set; }
+        [Parameter("Slow MA Length", DefaultValue = 34)]
+        public int Len3 { get; set; }
+
+        [Parameter("RSI Length", DefaultValue = 6)]
+        public int RSILen { get; set; }
+        [Parameter("RSI Smoothing Factor", DefaultValue = 3)]
+        public int SF { get; set; }
+        [Parameter("Fast QQE Factor", DefaultValue = 2.618)]
+        public double QQE { get; set; }
+        [Parameter("RSI Threshhold", DefaultValue = 10.0)]
+        public double Threshold { get; set; }
+        [Parameter("Use MA Filter", DefaultValue = false)]
+        public bool Filter { get; set; }
+        [Parameter("Use Trend Filter", DefaultValue = false)]
+        public bool DFilter { get; set; }
+
+        [Output("Buy Signal", LineColor = "Green", PlotType = PlotType.Points, Thickness = 5)]
+        public IndicatorDataSeries BuySignal { get; set; }
+        [Output("Sell Signal", LineColor = "Red", PlotType = PlotType.Points, Thickness = 5)]
+        public IndicatorDataSeries SellSignal { get; set; }
+
+        private RelativeStrengthIndex _rsi;
+        private ExponentialMovingAverage _rsiSmooth;
+        private IndicatorDataSeries _atrRsi, _longBand, _shortBand, _fastAtrRsiTL, _trend;
+        private ExponentialMovingAverage _maAtrRsi, _deltaFastAtrRsi;
+        private MovingAverage _fastMa, _medMa, _slowMa;
+
+        protected override void Initialize()
+        {
+            _rsi = Indicators.RelativeStrengthIndex(MarketData.GetSeries(IndicatorDataSeriesType.Close), RSILen);
+            _rsiSmooth = Indicators.ExponentialMovingAverage(_rsi.Result, SF);
+            _atrRsi = CreateDataSeries();
+            int wildersPeriod = RSILen * 2 - 1;
+            _maAtrRsi = Indicators.ExponentialMovingAverage(_atrRsi, wildersPeriod);
+            _deltaFastAtrRsi = Indicators.ExponentialMovingAverage(_maAtrRsi.Result, wildersPeriod);
+            _longBand = CreateDataSeries(); _shortBand = CreateDataSeries();
+            _fastAtrRsiTL = CreateDataSeries(); _trend = CreateDataSeries();
+            _fastMa = Indicators.MovingAverage(MarketData.GetSeries(IndicatorDataSeriesType.Close), Len1, Type1);
+            _medMa = Indicators.MovingAverage(MarketData.GetSeries(IndicatorDataSeriesType.Close), Len2, Type2);
+            _slowMa = Indicators.MovingAverage(MarketData.GetSeries(IndicatorDataSeriesType.Close), Len3, Type3);
+        }
+
+        public override void Calculate(int index)
+        {
+            int safetyBound = Math.Max(RSILen * 4, Len3 + 5);
+            if (index < safetyBound || double.IsNaN(_rsiSmooth.Result[index - 1])) return;
+
+            BuySignal[index] = double.NaN; SellSignal[index] = double.NaN;
+            _atrRsi[index] = Math.Abs(_rsiSmooth.Result[index - 1] - _rsiSmooth.Result[index]);
+            double delta = _deltaFastAtrRsi.Result[index] * QQE;
+            double rsiIndex = _rsiSmooth.Result[index];
+            double rsiIndexPrev = _rsiSmooth.Result[index - 1];
+
+            _longBand[index] = (rsiIndexPrev > _longBand[index - 1] && rsiIndex > _longBand[index - 1]) ? Math.Max(_longBand[index - 1], rsiIndex - delta) : rsiIndex - delta;
+            _shortBand[index] = (rsiIndexPrev < _shortBand[index - 1] && rsiIndex < _shortBand[index - 1]) ? Math.Min(_shortBand[index - 1], rsiIndex + delta) : rsiIndex + delta;
+
+            _trend[index] = _trend[index - 1];
+            if (rsiIndex > _shortBand[index - 1]) _trend[index] = 1;
+            else if (rsiIndex < _longBand[index - 1]) _trend[index] = -1;
+            _fastAtrRsiTL[index] = (_trend[index] == 1) ? _longBand[index] : _shortBand[index];
+
+            bool qqeBuy = (rsiIndexPrev - 50.0 < 0 && rsiIndex - 50.0 >= 0) || (rsiIndexPrev < _fastAtrRsiTL[index - 1] && rsiIndex >= _fastAtrRsiTL[index]) || (rsiIndexPrev < 50.0 - Threshold && rsiIndex >= 50.0 - Threshold);
+            bool qqeSell = (rsiIndexPrev - 50.0 > 0 && rsiIndex - 50.0 <= 0) || (rsiIndexPrev > _fastAtrRsiTL[index - 1] && rsiIndex <= _fastAtrRsiTL[index]) || (rsiIndexPrev > 50.0 + Threshold && rsiIndex <= 50.0 + Threshold);
+
+            double close = MarketData.Close[index];
+            bool maFilterBuy = !Filter || (close > _fastMa.Result[index] && _fastMa.Result[index] > _medMa.Result[index] && _medMa.Result[index] > _slowMa.Result[index]);
+            bool maFilterSell = !Filter || (close < _fastMa.Result[index] && _fastMa.Result[index] < _medMa.Result[index] && _medMa.Result[index] < _slowMa.Result[index]);
+            bool dirFilterBuy = !DFilter || (close > _slowMa.Result[index] && _medMa.Result[index] > _medMa.Result[index - 1]);
+            bool dirFilterSell = !DFilter || (close < _slowMa.Result[index] && _medMa.Result[index] < _medMa.Result[index - 1]);
+
+            if (qqeBuy && maFilterBuy && dirFilterBuy) BuySignal[index] = MarketData.Low[index] - (MarketData.Spread * 2);
+            else if (qqeSell && maFilterSell && dirFilterSell) SellSignal[index] = MarketData.High[index] + (MarketData.Spread * 2);
+        }
+    }
+}
+using System;
+using System.Linq;
+using cAlgo.API;
+using cAlgo.API.Indicators;
+using cAlgo.API.Internals;
+
+namespace cAlgo.Robots
+{
+    [Robot(TimeZone = TimeZones.UTC, AccessRights = AccessRights.None)]
+    public partial class QQEAllInOnePerfectExecutionBot : Robot
+    {
+        // --- KHAI BÁO THÔNG SỐ ĐẦU VÀO (PARAMETERS) ---
+        [Parameter("Khối lượng mỗi lệnh (Lots)", DefaultValue = 0.1, MinValue = 0.01, Step = 0.01)]
+        public double Volume { get; set; }
+        [Parameter("Mức Cắt lỗ ban đầu (USD)", DefaultValue = 6.0, MinValue = 0.1)]
+        public double InitialStopLossUsd { get; set; }
+        [Parameter("Kích hoạt dời lỗ khi lời (USD)", DefaultValue = 5.0, MinValue = 0.1)]
+        public double TriggerTrailingUsd { get; set; }
+        [Parameter("Khóa lợi nhuận gốc tối thiểu (USD)", DefaultValue = 1.0, MinValue = 0.0)]
+        public double LockProfitUsd { get; set; }
+        [Parameter("Bot Label", DefaultValue = "QQE_Perfect_MTF")]
+        public string BotLabel { get; set; }
+        [Parameter("Sử dụng bộ lọc (Hull 8/21/34)", DefaultValue = true)]
+        public bool UseFilter { get; set; }
+        [Parameter("Email Nhận Thông Báo", DefaultValue = "your_email@gmail.com")]
+        public string TargetEmail { get; set; }
+
+        // --- KHAI BÁO LƯU TRỮ DỮ LIỆU ĐA KHUNG ---
+        private Bars _bars5m, _bars30m, _bars45m;
+        private QQECrossRepaintIndicator _indicator5m, _indicator30m, _indicator45m;
+        private double _maxProfit5m = 0.0, _maxProfit30m = 0.0, _maxProfit45m = 0.0;
+        private DateTime _lastTickTime;
+        private int _recoveryCount = 0;
+
+        // Biến đếm nhấp nháy cho khung 45M
+        private int _lastBarIndex45m = -1;
+        private int _buyBlinkCount45m = 0, _sellBlinkCount45m = 0;
+        private bool _wasBuySignalPresent45m = false, _wasSellSignalPresent45m = false;
+
+        protected override void OnStart()
+        {
+            _lastTickTime = DateTime.Now;
+            InitializeAllIndicators();
+            Timer.Start(10); // Kích hoạt Watchdog tuần tra chống đơ hệ thống
+            Notifications.ShowPopup("Hệ thống QQE", "Đang nạp động cơ quét tín hiệu đa khung...", PopupIcon.Info);
+        }
+
+        private void InitializeAllIndicators()
+        {
+            try
+            {
+                _bars5m = MarketData.GetBars(TimeFrame.Minute5);
+                _bars30m = MarketData.GetBars(TimeFrame.Minute30);
+                _bars45m = MarketData.GetBars(TimeFrame.Minute45);
+
+                _indicator5m = Indicators.GetIndicator<QQECrossRepaintIndicator>(_bars5m, MovingAverageType.Hull, 8, MovingAverageType.Hull, 21, MovingAverageType.Hull, 34, 6, 3, 2.618, 10.0, UseFilter, false);
+                _indicator30m = Indicators.GetIndicator<QQECrossRepaintIndicator>(_bars30m, MovingAverageType.Hull, 8, MovingAverageType.Hull, 21, MovingAverageType.Hull, 34, 6, 3, 2.618, 10.0, UseFilter, false);
+                _indicator45m = Indicators.GetIndicator<QQECrossRepaintIndicator>(_bars45m, MovingAverageType.Hull, 8, MovingAverageType.Hull, 21, MovingAverageType.Hull, 34, 6, 3, 2.618, 10.0, UseFilter, false);
+                Print("[Live Engine] Liên kết luồng dữ liệu 5M, 30M, 45M ổn định!");
+            }
+            catch (Exception ex)
+            {
+                Print("[Live Engine Lỗi] Không thể nạp dữ liệu: " + ex.Message);
+            }
+        }
+
+        protected override void OnTick()
+        {
+            _lastTickTime = DateTime.Now;
+
+            // Gọi các hàm quản lý vốn (sẽ nằm ở Phần 3)
+            ManageFrameTrailingAndSl("5M", ref _maxProfit5m);
+            ManageFrameTrailingAndSl("30M", ref _maxProfit30m);
+            ManageFrameTrailingAndSl("45M", ref _maxProfit45m);
+
+            // Bắt tín hiệu live ngay trong nến đang chạy
+            CheckAndAlignOrderState_Standard("5M", _bars5m, _indicator5m);   
+            CheckAndAlignOrderState_Standard("30M", _bars30m, _indicator30m); 
+            CheckAndAlignOrderState_45MinBlink(); 
+        }
+
+        private void CheckAndAlignOrderState_Standard(string frameTag, Bars bars, QQECrossRepaintIndicator indicator)
+        {
+            int currentIndex = bars.Close.Count - 1;
+            if (currentIndex < 0) return;
+            
+            double buySignal = indicator.BuySignal[currentIndex];
+            double sellSignal = indicator.SellSignal[currentIndex];
+
+            if (!double.IsNaN(buySignal))
+            {
+                var hasBuyPosition = Positions.Any(p => p.Label == BotLabel && p.SymbolName == SymbolName && p.TradeType == TradeType.Buy && p.Comment.Contains(frameTag));
+                if (!hasBuyPosition) OpenMarketOrder(TradeType.Buy, frameTag);
+            }
+            if (!double.IsNaN(sellSignal))
+            {
+                var hasSellPosition = Positions.Any(p => p.Label == BotLabel && p.SymbolName == SymbolName && p.TradeType == TradeType.Sell && p.Comment.Contains(frameTag));
+                if (!hasSellPosition) OpenMarketOrder(TradeType.Sell, frameTag);
+            }
+        }
+
+        private void CheckAndAlignOrderState_45MinBlink()
+        {
+            int currentIndex = _bars45m.Close.Count - 1;
+            if (currentIndex < 0) return;
+
+            if (currentIndex != _lastBarIndex45m)
+            {
+                _buyBlinkCount45m = 0; _sellBlinkCount45m = 0;
+                _wasBuySignalPresent45m = false; _wasSellSignalPresent45m = false;
+                _lastBarIndex45m = currentIndex;
+            }
+
+            double buySignal = _indicator45m.BuySignal[currentIndex];
+            double sellSignal = _indicator45m.SellSignal[currentIndex];
+
+            bool isBuyNow = !double.IsNaN(buySignal);
+            bool isSellNow = !double.IsNaN(sellSignal);
+
+            if (isBuyNow && !_wasBuySignalPresent45m) { _buyBlinkCount45m++; _wasBuySignalPresent45m = true; Print($"[BỘ ĐẾM 45M] BUY nhấp nháy lần thứ: {_buyBlinkCount45m}"); }
+            else if (!isBuyNow && _wasBuySignalPresent45m) { _wasBuySignalPresent45m = false; }
+
+            if (isSellNow && !_wasSellSignalPresent45m) { _sellBlinkCount45m++; _wasSellSignalPresent45m = true; Print($"[BỘ ĐẾM 45M] SELL nhấp nháy lần thứ: {_sellBlinkCount45m}"); }
+            else if (!isSellNow && _wasSellSignalPresent45m) { _wasSellSignalPresent45m = false; }
+
+            if (_buyBlinkCount45m >= 2)
+            {
+                var hasBuyPosition = Positions.Any(p => p.Label == BotLabel && p.SymbolName == SymbolName && p.TradeType == TradeType.Buy && p.Comment.Contains("45M"));
+                if (!hasBuyPosition) { Print("[45M] Tín hiệu hợp lệ (2 lần nhấp nháy)! Khớp lẹnh BUY."); OpenMarketOrder(TradeType.Buy, "45M"); }
+            }
+            if (_sellBlinkCount45m >= 2)
+            {
+                var hasSellPosition = Positions.Any(p => p.Label == BotLabel && p.SymbolName == SymbolName && p.TradeType == TradeType.Sell && p.Comment.Contains("45M"));
+                if (!hasSellPosition) { Print("[45M] Tín hiệu hợp lệ (2 lần nhấp nháy)! Khớp lệnh SELL."); OpenMarketOrder(TradeType.Sell, "45M"); }
+            }
+        }
+// --- HÀM ĐỌC GIÁ TRỊ LỢI NHUẬN CHUẨN ĐỊNH DANH USD TÀI KHOẢN ---
+        private double GetProfitInUsd(Position position)
+        {
+            double accountProfit = position.NetProfit;
+            if (Account.Asset.Name == "USD") return accountProfit;
+            var conversionRate = ConvertAsset("USD", Account.Asset.Name);
+            if (conversionRate == 0) return accountProfit; 
+            return accountProfit / conversionRate;
+        }
+
+        // --- HÀM TỰ ĐỘNG TRAILING STOP TỊNH TIẾN BÁM ĐUÔI ĐỈNH LÃI ĐỘC LẬP TỪNG KHUNG ---
+        private void ManageFrameTrailingAndSl(string frameTag, ref double maxProfitVar)
+        {
+            var position = Positions.FirstOrDefault(p => p.Label == BotLabel && p.SymbolName == SymbolName && p.Comment.Contains(frameTag));
+            if (position == null) { maxProfitVar = 0.0; return; }
+
+            double currentProfitUsd = GetProfitInUsd(position);
+
+            // TRƯỜNG HỢP A: Lệnh ở trạng thái ban đầu chưa dời lỗ
+            if (position.Comment.StartsWith("Normal"))
+            {
+                if (currentProfitUsd >= TriggerTrailingUsd)
+                {
+                    maxProfitVar = currentProfitUsd; // Ghi nhận đỉnh lãi đầu tiên
+                    ModifyPosition(position, position.VolumeInUnits, "TrailingActive_" + frameTag);
+                    Print($"[{frameTag}] Đạt mốc +{currentProfitUsd}$. Kích hoạt dời lỗ tịnh tiến bám đuôi đỉnh!");
+                    return;
+                }
+                if (currentProfitUsd <= -InitialStopLossUsd)
+                {
+                    ClosePosition(position);
+                    Print($"[{frameTag}] Cắt lỗ ban đầu tại mốc rủi ro: {currentProfitUsd} USD.");
+                }
+            }
+            // TRƯỜNG HỢP B: Lệnh đang gồng lãi tịnh tiến bám đuôi đỉnh
+            else if (position.Comment.StartsWith("TrailingActive"))
+            {
+                // Nếu sóng tiếp tục đẩy lãi cao hơn đỉnh cũ, cập nhật lại biến đỉnh lãi
+                if (currentProfitUsd > maxProfitVar) maxProfitVar = currentProfitUsd;
+
+                // Tính toán mốc chặn lãi di động (Khoảng gap mặc định = 5$ kích hoạt - 1$ khóa = 4$)
+                double trailingSlGap = TriggerTrailingUsd - LockProfitUsd; 
+                double dynamicStopLossUsd = maxProfitVar - trailingSlGap;
+
+                // Giá quay đầu, lợi nhuận sụt giảm xuống dưới mốc chặn tịnh tiến -> Chốt lời giữ tiền túi
+                if (currentProfitUsd <= dynamicStopLossUsd)
+                {
+                    ClosePosition(position);
+                    Print($"[{frameTag} Chốt Lời Bám Đuôi] Sóng đảo chiều. Đóng lệnh tại mức lãi: +{currentProfitUsd}$ (Đỉnh sóng đạt: +{maxProfitVar}$)");
+                }
+            }
+        }
+
+        // --- HÀM THỰC THI LỆNH THỊ TRƯỜNG VÀ ĐẢO VỊ THẾ KHÔNG ĐỘ TRỄ ---
+        private void OpenMarketOrder(TradeType tradeType, string frameTag)
+        {
+            TradeType oppositeType = (tradeType == TradeType.Buy) ? TradeType.Sell : TradeType.Buy;
+            
+            // Tìm và xóa lệnh ngược chiều của riêng khung đó trước khi đảo chiều vị thế
+            var oppositePos = Positions.FirstOrDefault(p => p.Label == BotLabel && p.SymbolName == SymbolName && p.TradeType == oppositeType && p.Comment.Contains(frameTag));
+            if (oppositePos != null) 
+            { 
+                var closeResult = ClosePosition(oppositePos); 
+                if (!closeResult.IsSuccessful) return; 
+            }
+
+            var volumeInUnits = Symbol.QuantityToVolumeInUnits(Volume);
+            var tradeResult = ExecuteMarketOrder(tradeType, SymbolName, volumeInUnits, BotLabel, null, null, null, "Normal_" + frameTag);
+            
+            if (tradeResult.IsSuccessful)
+            {
+                Print($"[{frameTag}] Khớp lệnh {tradeType.ToString().ToUpper()} trực tiếp thành công (ID: {tradeResult.Position.Id})!");
+            }
+            else
+            {
+                Print($"[LỖI SÀN] Khung {frameTag} bị từ chối lệnh từ Server: {tradeResult.Error}. Hệ thống duy trì trạng thái quét bù!");
+            }
+        }
+
+        // --- BỘ TUẦN TRA WATCHDOG: TỰ ĐỘNG PHÁT HIỆN ĐƠ/NGHẼN VÀ TỰ KHỞI ĐỘNG LẠI CHỈ BÁO ---
+        protected override void OnTimer()
+        {
+            if ((DateTime.Now - _lastTickTime).TotalSeconds > 30 && IsMarketOpen())
+            {
+                _recoveryCount++;
+                string alertTitle = "CẢNH BÁO NGHẼN ĐA KHUNG!";
+                string alertMessage = $"Phát hiện hệ thống đơ quá 30 giây. Đang tự kích hoạt lại chỉ báo lần thứ {_recoveryCount}!";
+                
+                Print($"[{alertTitle}] {alertMessage}");
+                Notifications.ShowPopup(alertTitle, alertMessage, PopupIcon.Warning);
+                
+                if (!string.IsNullOrEmpty(TargetEmail) && TargetEmail.Contains("@")) 
+                    Notifications.SendEmail("system@ctrader.com", TargetEmail, alertTitle, alertMessage);
+                
+                InitializeAllIndicators(); // Kích hoạt lại luồng kết nối chỉ báo lõi
+                _lastTickTime = DateTime.Now;
+            }
+        }
+
+        // --- TỰ ĐỘNG ĐỒNG BỘ LẠI KHI CÓ MẠNG INTERNET TRỞ LẠI ---
+        protected override void OnConnectionChanged(Boolean isConnected)
+        {
+            if (isConnected) 
+            { 
+                InitializeAllIndicators(); 
+                _lastTickTime = DateTime.Now; 
+            }
+        }
+
+        private bool IsMarketOpen() => Server.Time.DayOfWeek != DayOfWeek.Saturday && Server.Time.DayOfWeek != DayOfWeek.Sunday;
+    }
+}
